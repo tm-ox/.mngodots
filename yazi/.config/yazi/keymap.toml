@@ -1,6 +1,6 @@
 [[mgr.prepend_keymap]]
 on = [".", "a"]
-run = "cd ~/Documents/agents/workspace"
+run = "cd ~/workspace"
 desc = "agents workspace"
 
 [[mgr.prepend_keymap]]
