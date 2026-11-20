@@ -93,7 +93,7 @@ const inboxRow = (n, me) => {
   const act = otherAt > myAt ? otherAt : 0;
   const appr = rev.filter((x) => x.state === "APPROVED" && x.author?.login && x.author.login !== by).map((x) => x.author.login);
   const risk = riskOf(n);
-  return { act, repo: n.repository.nameWithOwner, n: n.number, title: n.title, url: n.url, author: by, createdAt: n.createdAt, updatedAt: n.updatedAt, draft: n.isDraft, add: n.additions, del: n.deletions, files: n.changedFiles, ci: ciOf(n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state), decision: n.reviewDecision ?? "", my: mine?.state ?? "", flag, appr, risk, covered: appr.length > 0 && !(risk && appr.length < 2) };
+  return { act, repo: n.repository.nameWithOwner, n: n.number, title: n.title, url: n.url, author: by, createdAt: n.createdAt, updatedAt: n.updatedAt, draft: n.isDraft, add: n.additions, del: n.deletions, files: n.changedFiles, ci: ciOf(n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state), decision: n.reviewDecision ?? "", my: mine?.state ?? "", flag, appr, risk, head: n.headRefOid, covered: appr.length > 0 && !(risk && appr.length < 2) };
 };
 // A PR of yours is ready once someone approved, nothing asks for changes and CI is not failing or running.
 const readyOf = (d) => !d.draft && d.decision !== "CHANGES_REQUESTED" && (d.appr.length > 0 || d.decision === "APPROVED") && d.ci !== "fail" && d.ci !== "wait";
@@ -252,9 +252,11 @@ export default class WorkspaceStatus extends View {
         const rows = (k) => (data[k]?.nodes ?? []).filter((n) => n && n.repository).map((n) => inboxRow(n, me));
         const inbox = { at: Date.now(), me, scope: orgs.join(","), review: rows("a"), waiting: rows("b"), mine: rows("c"), all: rows("d") };
         // Toast for each new review request after the first scan (which only records).
+        const parked = new Set(shared("pr-parked") || []); // drafted by Rev or marked can't review (Inbox mod)
         for (const d of inbox.review) {
           if (d.draft || d.covered || this.asked.has(d.url)) continue;
-          this.asked.add(d.url);
+          this.asked.add(d.url); // recorded even when parked, so undoing a park does not toast it as new
+          if (parked.has(d.url)) continue;
           if (this.inboxSeen) {
             setShared("git-tab", "inbox");
             notify({ title: `Review requested: #${d.n}`, body: `${d.repo.split("/")[1]} | ${d.title}`, level: "warning", timeout: 0, action: { name: "mod.open", args: { name: "changes-float" } } });
@@ -279,10 +281,10 @@ export default class WorkspaceStatus extends View {
         }
         this.inboxSeen = true;
         setShared("inbox", inbox); setShared("inbox-error", "");
-        const unc = inbox.review.filter((d) => !d.draft && !d.covered).sort((x, y) => Date.parse(x.createdAt) - Date.parse(y.createdAt));
+        const unc = inbox.review.filter((d) => !d.draft && !d.covered && !parked.has(d.url)).sort((x, y) => Date.parse(x.createdAt) - Date.parse(y.createdAt));
         const counts = { review: unc.length, fix: inbox.mine.filter((d) => !d.draft && d.decision === "CHANGES_REQUESTED").length, oldest: unc[0]?.createdAt ?? "", rerev: inbox.waiting.filter((d) => d.flag).length, ready: inbox.mine.filter(readyOf).length, talk: inbox.waiting.filter((d) => !d.draft && d.act > ((shared("pr-seen") || {})[d.url] || 0)).length, fix: inbox.mine.filter((d) => !d.draft && (d.decision === "CHANGES_REQUESTED" || d.ci === "fail")).length };
         if (JSON.stringify(counts) !== JSON.stringify(shared("inbox-counts"))) setShared("inbox-counts", counts); // header chips (tabs-tm)
-        const reviews = inbox.review.filter((d) => !d.draft && !d.covered).map((d) => ({ n: d.n, repo: d.repo })), rerev = inbox.waiting.filter((d) => d.flag).length, ready = inbox.mine.filter(readyOf).length;
+        const reviews = inbox.review.filter((d) => !d.draft && !d.covered && !parked.has(d.url)).map((d) => ({ n: d.n, repo: d.repo })), rerev = inbox.waiting.filter((d) => d.flag).length, ready = inbox.mine.filter(readyOf).length;
         if (JSON.stringify(reviews) !== JSON.stringify(this.reviews) || rerev !== this.rerev || ready !== this.ready) { this.reviews = reviews; this.rerev = rerev; this.ready = ready; cx.notify(); }
       } catch (e) {
         // Any failed refresh while a recent good inbox exists (a cut-short reply, a GitHub HTML error page, a timeout) is a blip:

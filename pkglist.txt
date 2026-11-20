@@ -16,6 +16,7 @@ chromium
 clang
 cliphist
 cmake
+cmark-gfm
 cpio
 cpupower
 ddgr

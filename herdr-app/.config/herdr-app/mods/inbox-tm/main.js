@@ -9,6 +9,7 @@ import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { run, theme, shared, setShared, nextCommand, exec, hc, home, terminals, notify, focused } from "herdr";
 import { leavePanel, dictate, clean, keyChip, keyHints } from "./lib.js";
 import { SchedView, hcron } from "./sched-form.js";
+import { PrView } from "./pr-view.js";
 import { DevForm, bookmarks, removeBookmark, presetFor } from "./devs-form.js";
 import { MARK, BM_KEY, short, PROBE, parse, tidy, sleep, dage, launch, kill } from "./devs.js";
 
@@ -24,14 +25,14 @@ const saveFolded = (s) => { try { localStorage.setItem(LS, JSON.stringify([...s]
 
 const DAY = 864e5;
 const SHOW_READY = false; // approved PRs of mine: off while tm does not merge; turn on for repos where tm merges
-const LABEL = { fix: "to fix", review: "to review", rerev: "re-review", talk: "comments", wait: "waiting", ready: "ready", overdue: "overdue", today: "today", running: "running", stopped: "stopped", on: "on", pending: "pending" };
+const LABEL = { draft: "draft", cant: "can't review", fix: "to fix", review: "to review", rerev: "re-review", talk: "comments", wait: "waiting", ready: "ready", overdue: "overdue", today: "today", running: "running", stopped: "stopped", on: "on", pending: "pending" };
 const HCRON = async (args) => { const r = await exec("sh", ["-c", '"$HOME/.local/bin/hcron" "$@"', "hcron", ...args], { on: "tm-serve", timeout: 20000 }); if (r.code !== 0) throw new Error("hcron failed"); return JSON.parse(r.stdout); };
 const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const nextWhen = (ts) => { const d = new Date(ts * 1000), diff = (d - Date.now()) / 1000, p = (n) => String(n).padStart(2, "0"); return diff < 3600 ? `in ${Math.max(1, Math.round(diff / 60))}m` : diff < 86400 ? `in ${Math.floor(diff / 3600)}h` : `${DOW[d.getDay()]} ${p(d.getHours())}:${p(d.getMinutes())}`; };
-const GROUP = { tasks: "mine", appr: "repo", prs: "repo", wait: "repo" }; // a rule is drawn where the group changes
+const GROUP = { tasks: "mine", appr: "repo", drafts: "repo", prs: "repo", cant: "repo", wait: "repo" }; // a rule is drawn where the group changes
 const PINNED = ["sched", "dev"]; // occasional sections: pinned under a divider at the bottom of the panel
 const WAIT_DAYS = 3; // a waiting item older than this turns the group count amber
-const AUTO_FOLD = ["dev", "sched", "wait"]; // occasional sections: folded on load only; the state is kept after that
+const AUTO_FOLD = ["dev", "sched", "wait", "cant"]; // occasional sections: folded on load only; the state is kept after that
 
 
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -39,6 +40,15 @@ const api = async (req) => { try { const r = await exec(home() + "/workspace/.to
 const isDone = (i) => i.status === "COMPLETED" || i.status === "CANCELLED";
 const MAX_TASKS = 12;
 const age = (iso) => { const s = (Date.now() - Date.parse(iso)) / 1000; return s >= 86400 ? `${Math.floor(s / 86400)}d` : s >= 3600 ? `${Math.floor(s / 3600)}h` : `${Math.max(1, Math.floor(s / 60))}m`; };
+// Review requests tm cannot act on. Two sources: tm (u key, shared "pr-skip", keyed "<repo>#<n>") and agents (marker file
+// <date>-<repo>-<n>-cant-review.md in tm-serve rev/docs, first non-heading line = reason). A local entry with cleared:true wins
+// over an agent marker (tm undid it). DRAFTS and AGENT_SKIPS are filled by the panel so sections() needs no extra arguments.
+let DRAFTS = new Set(), AGENT_SKIPS = new Map();
+// POSTED: "<repo>#<n>" -> head sha prefix from Rev's INDEX.md ("" if none) for reviews already posted. Such a PR is waiting on others, not to review, while its head is unchanged.
+let POSTED = new Map();
+const isPosted = (d) => { const h = POSTED.get(keyOf(d)); return h !== undefined && (!h || !d.head || d.head.startsWith(h)); };
+const keyOf = (d) => `${d.repo.split("/")[1] ?? d.repo}#${d.n}`;
+const skipOf = (d) => { const l = (shared("pr-skip") || {})[keyOf(d)]; if (l) return l.cleared ? null : l; const a = AGENT_SKIPS.get(keyOf(d)); return a ? { reason: a, by: "rev" } : null; };
 const seenAt = (d) => (shared("pr-seen") || {})[d.url] || 0;
 
 function sections(inb) {
@@ -46,6 +56,9 @@ function sections(inb) {
   const real = (l) => (l ?? []).filter((d) => !d.draft);
   const mine = real(inb.mine), waiting = real(inb.waiting), review = real(inb.review);
   const fix = pick(mine, (d) => d.decision === "CHANGES_REQUESTED"); // only when a reviewer asked for changes
+  const donePosted = pick(review, (d) => !d.covered && !d.my && isPosted(d));
+  const cant = pick(review, (d) => !d.covered && Boolean(skipOf(d)));
+  const drafted = pick(review, (d) => !d.covered && !d.my && DRAFTS.has(keyOf(d))).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const toReview = pick(review, (d) => !d.covered).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const rerev = pick(waiting, (d) => Boolean(d.flag));
   const talk = pick(waiting, (d) => d.act > seenAt(d)); // comments on PRs tm reviewed; comments on tm's own PRs are waiting on others
@@ -53,8 +66,8 @@ function sections(inb) {
   const covered = review.filter((d) => d.covered && !take.has(d.url)).length;
   // Nothing for tm to do: own PRs with nothing to fix, PRs tm reviewed with no new commits, threads where tm spoke last
   // (act is 0 then). Approved own PRs that are ready to merge stay out: that is tm's move, not a wait.
-  const wait = [...pick(waiting, () => true), ...pick(mine, (d) => !(d.decision === "APPROVED" || (d.appr.length > 0 && d.ci !== "wait" && d.ci !== "fail")))].sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
-  return { fix, toReview, rerev, talk, ready, wait, covered };
+  const wait = [...donePosted, ...pick(waiting, () => true), ...pick(mine, (d) => !(d.decision === "APPROVED" || (d.appr.length > 0 && d.ci !== "wait" && d.ci !== "fail")))].sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+  return { fix, toReview, drafted, cant, rerev, talk, ready, wait, covered };
 }
 
 // dev-server and throwaway-mongo on tm-serve, from status-git's shared("broker") probe (plain status lines). Ids are
@@ -70,12 +83,13 @@ export default class InboxPanel extends View {
   init(_props, cx) {
     this.cxRef = cx;
     this.inb = shared("inbox") || null; this.err = shared("inbox-error") || "";
+    this.skipping = null; this.skipState = InputState.new({ placeholder: "Why can't you review it?  Enter saves, Esc cancels" }); this.skipState.on("submit", (_e, cx) => this.submitSkip(cx)); this.skipState.on("blur", (_e, cx) => { if (this.skipping) this.endSkip(cx, false); });
     this.drafts = new Set(); this.loadDrafts(cx); cx.timer.every(30000, (cx) => this.loadDrafts(cx));
     this.adding = false; this.cal = "tm"; this.addState = InputState.new({ placeholder: "New task…   @today  @tomorrow  @2026-11-20" });
     this.addState.on("submit", (_e, cx) => this.submitAdd(cx));
     this.addState.on("blur", (_e, cx) => { if (this.adding && !this.addState.value().trim()) { this.adding = false; cx.notify(); } });
     this.tasks = null; this.loadTasks(cx); cx.timer.every(60000, (cx) => this.loadTasks(cx));
-    this.devs = null; this.devf = null; this.schedv = null; this.armed = null; this.scanDevs(cx); cx.timer.every(8000, (cx) => this.scanDevs(cx));
+    this.devs = null; this.devf = null; this.schedv = null; this.pv = null; this.armed = null; this.scanDevs(cx); cx.timer.every(8000, (cx) => this.scanDevs(cx));
     this.folded = loadFolded(); AUTO_FOLD.forEach((k) => this.folded.add(k)); this.devOpenAt = 0;
     this.jobs = null; this.loadJobs(cx); cx.timer.every(60000, (cx) => this.loadJobs(cx));
     this.dv = null; this.draftFiles = new Map(); this.det = null; this.marks = new Map(); this.confirm = false; this.running = false; this.results = null; this.pauseUntil = 0;
@@ -92,6 +106,7 @@ export default class InboxPanel extends View {
       if (ask > (this.devAsk ?? Date.now())) { this.folded.delete("dev"); this.devOpenAt = Date.now(); saveFolded(this.folded); }
       this.devAsk = Math.max(ask, this.devAsk ?? 0);
       if (this.det && !this.det.busy && !this.running && Date.now() - this.det.at > 15000) this.loadDetail(cx);
+      this.publishParked();
       cx.notify(); // also keeps the relative ages and "new" marks current
     });
   }
@@ -104,15 +119,57 @@ export default class InboxPanel extends View {
         const r = await exec("sh", ["-c", 'ls "$HOME"/workspace/rev/docs/ 2>/dev/null'], { on: REV_HOST });
         if (r.code !== 0) return;
         const set = new Set(), files = new Map();
-        for (const f of r.stdout.split("\n").map((x) => x.trim()).sort()) { const m = /^\d{4}-\d{2}-\d{2}-(.+)-(\d+)-review\.md$/.exec(f); if (m) { set.add(m[1] + "#" + m[2]); files.set(m[1] + "#" + m[2], f); } }
-        this.draftFiles = files;
+        // Rev's INDEX.md is the source for a draft's status: "<repo>#<n> | verdict | risk | file | <status>"; the last line per PR wins.
+        // A PR whose status starts with "posted" is no longer a draft to check (a later review request on it is a normal request).
+        const posted = new Map();
+        try {
+          const ix = await exec("sh", ["-c", 'cat "$HOME"/workspace/rev/docs/INDEX.md 2>/dev/null'], { on: REV_HOST });
+          if (ix.code === 0) { const last = new Map(); for (const ln of ix.stdout.split("\n")) { const c = ln.split("|").map((x) => x.trim()); if (c.length >= 5 && /^[\w.-]+#\d+$/.test(c[0])) last.set(c[0], c[4]); } for (const [k, s] of last) if (/^posted\b/i.test(s)) posted.set(k, (/\(head ([0-9a-f]{7,40})\)/i.exec(s) ?? [])[1] ?? ""); }
+        } catch {}
+        for (const f of r.stdout.split("\n").map((x) => x.trim()).sort()) { const m = /^\d{4}-\d{2}-\d{2}-(.+)-(\d+)-review\.md$/.exec(f); if (m) { if (!posted.has(m[1] + "#" + m[2])) set.add(m[1] + "#" + m[2]); files.set(m[1] + "#" + m[2], f); } }
+        const marks = r.stdout.split("\n").map((x) => x.trim()).filter((f) => /^[\w.-]+$/.test(f) && /^\d{4}-\d{2}-\d{2}-.+-\d+-cant-review\.md$/.test(f)), skips = new Map();
+        if (marks.length) {
+          const q = await exec("sh", ["-c", 'cd "$HOME"/workspace/rev/docs 2>/dev/null && for f in "$@"; do printf "@@%s\\n" "$f"; head -c 600 "$f"; echo; done', "sh", ...marks], { on: REV_HOST });
+          if (q.code === 0) for (const blk of q.stdout.split(/^@@/m).slice(1)) {
+            const [name, ...rest] = blk.split("\n"), m = /^\d{4}-\d{2}-\d{2}-(.+)-(\d+)-cant-review\.md$/.exec(name.trim());
+            if (!m) continue;
+            const lines = rest.map((x) => x.trim()).filter(Boolean), text = lines.find((l) => !l.startsWith("#")) ?? lines[0] ?? "";
+            files.set("skip:" + m[1] + "#" + m[2], name.trim()); skips.set(m[1] + "#" + m[2], clean(text.replace(/^[#>*\-\s]+/, ""), 120) || "marked by rev");
+          }
+        }
+        POSTED = posted; this.draftFiles = files;
+        if ([...skips].join() !== [...AGENT_SKIPS].join()) { AGENT_SKIPS = skips; cx.notify(); }
         try {
           const l = await hc(["exec", "sh", "-c", 'find "$HOME/workspace" "$HOME/repos" -maxdepth 8 -path "*/docs/drafts/*-pr-*.md" 2>/dev/null']);
           if (l.code === 0) for (const f of l.stdout.split("\n")) { const m = /^(.+)-pr-(\d+)\.md$/.exec(f.trim().split("/").pop()); if (m) set.add(m[1] + "#" + m[2]); }
         } catch {}
-        if ([...set].sort().join() !== [...this.drafts].sort().join()) { this.drafts = set; cx.notify(); }
+        if ([...set].sort().join() !== [...this.drafts].sort().join()) { this.drafts = set; DRAFTS = set; cx.notify(); }
       } catch {}
     });
+  }
+
+  // u on a review row: an input row opens in the "Can't review" section; Enter saves the reason (blank is fine), Esc cancels.
+  // u on a Can't review row undoes it (also for an agent marker: a local cleared entry wins, the file on tm-serve stays).
+  startSkip(d, cx) {
+    this.skipping = d; this.folded.delete("cant"); this.skipState.set_value(""); this.sel = "a:skip"; cx.notify();
+    cx.timer.after(40, () => this.skipState.focus());
+  }
+
+  endSkip(cx, refocus = true) { const d = this.skipping; this.skipping = null; this.skipState.set_value(""); if (d && this.sel === "a:skip") this.sel = "r:" + d.url; if (refocus) this.handle.focus(); cx.notify(); }
+
+  submitSkip(cx) {
+    const d = this.skipping; if (!d) return;
+    const m = { ...(shared("pr-skip") || {}) }; m[keyOf(d)] = { reason: clean(this.skipState.value().trim(), 80) || "can't review", by: "tm", at: Date.now() };
+    setShared("pr-skip", m); this.publishParked(); this.endSkip(cx);
+  }
+
+  unskip(d, cx) { const m = { ...(shared("pr-skip") || {}) }; m[keyOf(d)] = { cleared: true, at: Date.now() }; setShared("pr-skip", m); this.publishParked(); cx.notify(); }
+
+  // status-git counts, toasts and the header chip skip these PRs: it reads the list of urls from shared("pr-parked").
+  publishParked() {
+    const inb = this.inb; if (!inb) return;
+    const urls = (inb.review ?? []).filter((d) => !d.covered && (skipOf(d) || (!d.my && (DRAFTS.has(keyOf(d)) || isPosted(d))))).map((d) => d.url).sort();
+    if (JSON.stringify(urls) !== JSON.stringify(shared("pr-parked") ?? [])) setShared("pr-parked", urls);
   }
 
   // Quick add: n (or +) opens a row at the top; Enter saves, Tab / the chip cycles TM, YNK, WRK, Esc cancels. A trailing
@@ -271,6 +328,9 @@ export default class InboxPanel extends View {
       const hide = this.queuedPrs(), vis = (l) => l.filter((d) => !hide.has(this.prKey(d.repo, d.n)));
       const cats = [["fix", vis(s.fix)], ["review", vis(s.toReview)], ["rerev", vis(s.rerev)], ["talk", vis(s.talk)], ["ready", vis(s.ready)]];
       const n = cats.reduce((a, [, l]) => a + l.length, 0);
+      const dr = vis(s.drafted), cn = vis(s.cant);
+      push("drafts", "Drafts to check", dr.length, [["draft", dr.length]], dr.map((d) => ({ id: "r:" + d.url, key: "drafts", kind: "pr", cat: "draft", d })));
+      push("cant", "Can't review", cn.length, [["cant", cn.length]], [...(this.skipping ? [{ id: "a:skip", key: "cant", kind: "skip" }] : []), ...cn.map((d) => ({ id: "r:" + d.url, key: "cant", kind: "pr", cat: "cant", d }))], Boolean(this.skipping));
       push("prs", "Pull requests", n, cats.filter(([, l]) => l.length).map(([k, l]) => [k, l.length]), cats.flatMap(([cat, list]) => list.map((d) => ({ id: "r:" + d.url, key: "prs", kind: "pr", cat, d }))));
     }
     if (this.tasks?.length || this.adding) {
@@ -291,7 +351,7 @@ export default class InboxPanel extends View {
         [...(this.devf ? [{ id: "f:dev", key: "dev", kind: "devform" }] : []), ...bms.map((b) => ({ id: "b:" + b.id, key: "dev", kind: "bm", b })), ...this.devs.map((l) => ({ id: "d:" + l.pid + ":" + l.port, key: "dev", kind: "dev", l })), ...srv.map((x) => ({ id: "v:" + x.type + x.id, key: "dev", kind: "srv", x }))], Boolean(this.devf));
     }
     // Order: mine (Tasks) first, then repo work (Approvals, Pull requests, Waiting), then the pinned occasional sections. Stable sort keeps row order.
-    const rank = { tasks: 0, appr: 1, prs: 2, wait: 3, sched: 4, dev: 5 };
+    const rank = { tasks: 0, appr: 1, drafts: 2, prs: 3, cant: 4, wait: 5, sched: 6, dev: 7 };
     out.sort((a, b) => (rank[a.key] ?? 9) - (rank[b.key] ?? 9));
     return out;
   }
@@ -322,10 +382,13 @@ export default class InboxPanel extends View {
   key(e, cx) {
     const k = e.key, items = this.det ? [] : this.items();
     if (this.dv) return this.dvKey(e, cx);
+    if (this.pv) return this.pv.key(e, cx);
     if (this.schedv) return this.schedv.key(e, cx);
     if (this.devf) return this.devf.key(e, cx);
     if (this.det) return this.detKey(e, cx);
     if (this.adding && dictate(e, cx, this.addState)) return;
+    if (this.skipping && dictate(e, cx, this.skipState)) return;
+    if (this.skipping) { if (k === "escape") this.endSkip(cx); else return; cx.stop_propagation(); return; }
     if (this.adding) { if (k === "escape") this.endAdd(cx); else if (k === "tab") this.cycleCal(cx); else return; cx.stop_propagation(); return; }
     if (e.modifiers?.alt && ["h", "j", "k", "l"].includes(k)) { leavePanel({ h: "left", j: "down", k: "up", l: "right" }[k]); cx.timer.after(150, (cx) => cx.notify()); cx.stop_propagation(); return; }
     if (k === "escape") { leavePanel("left"); cx.timer.after(150, (cx) => cx.notify()); cx.stop_propagation(); return; }
@@ -343,6 +406,8 @@ export default class InboxPanel extends View {
     else if (k === "space" && cur?.kind === "job") { this.toggleJob(cur.j, cx); }
     else if (k === "r" && cur?.kind === "job") { this.runJob(cur.j, cx); }
     else if ((k === "enter" || k === "space") && cur) { if (cur.head) this.fold(cur.key, cx); else this.activate(cur); }
+    else if (k === "u" && cur?.kind === "pr" && (cur.cat === "review" || cur.cat === "draft")) { this.startSkip(cur.d, cx); return cx.stop_propagation(); }
+    else if (k === "u" && cur?.kind === "pr" && cur.cat === "cant") { this.unskip(cur.d, cx); return cx.stop_propagation(); }
     else if (k === "d" && cur?.kind === "task") { this.remove(cur.k, cx); return cx.stop_propagation(); }
     else if (k === "x" && cur?.kind === "task") { this.complete(cur.k, cx); return cx.stop_propagation(); }
     else if ((k === "s" || k === "r") && cur?.kind === "bm") { this.startBm(cur.b, cx); }
@@ -355,6 +420,7 @@ export default class InboxPanel extends View {
     else if (k === "o" && this.bmOf(cur)) { this.output(this.bmOf(cur)); }
     else if (k === "a") this.foldAll(cx);
     else if (k === "r") { setShared("inbox-ask", Date.now()); setShared("broker-ask", Date.now()); }
+    else if (k === "o" && cur?.kind === "pr") { this.open(cur.d); }
     else if (k === "o") { setShared("git-tab", "inbox"); run("mod.open", { name: "changes-float" }); }
     else return;
     cx.stop_propagation(); cx.notify();
@@ -408,17 +474,33 @@ export default class InboxPanel extends View {
 
   // A Rev draft for a PR: Enter on a drafted row reads it here (tm-serve ~/workspace/rev/docs) instead of opening the git window.
   // Read-only: queuing stays with Rev after tm's go in its session; the queued review then shows up as an approval row here.
-  openDraft(d, file) {
+  // Any other PR row: read-only view in the panel (o opens the git window). A parked PR shows why at the top.
+  openPv(d, cat) {
+    const sk = cat === "cant" ? skipOf(d) : null;
+    this.pv = new PrView(this, d, sk ? { label: `Can't review · ${sk.by}`, text: sk.reason } : null);
+    this.pv.load(this.cxRef); this.cxRef.notify();
+  }
+
+  openDraft(d, file, kind = "draft") {
     if (!/^[\w.-]+\/[\w.-]+$/.test(d.repo) || !/^\d+$/.test(String(d.n)) || !/^[\w.-]+\.md$/.test(file)) return this.open(d);
-    const dv = (this.dv = { d, file, text: "", loading: true, err: "", busy: false });
+    const dv = (this.dv = { d, file, kind, text: "", loading: true, err: "", busy: false });
     this.cxRef.notify();
     exec("sh", ["-c", `cat "$HOME/workspace/rev/docs/${file}"`], { on: REV_HOST, timeout: 30000 })
-      .then((r) => { if (this.dv !== dv) return; if (r.code !== 0) dv.err = "could not read the draft"; else dv.text = clean(r.stdout, 40000); })
+      .then((r) => { if (this.dv !== dv) return; if (r.code !== 0) dv.err = "could not read the file"; else dv.text = clean(r.stdout, 40000); })
       .catch((e) => { if (this.dv === dv) dv.err = clean(e.message ?? e, 160); })
       .then(() => { if (this.dv === dv) dv.loading = false; this.cxRef.notify(); });
   }
 
   draftMode() { const m = /Verdict\W*\s*(\w+)/i.exec((this.dv?.text ?? "").split(/^##\s/m)[0]); return m && m[1].toLowerCase() === "approve" ? "--approve" : "--comment"; }
+
+  // j/k in a draft or PR view: open the next/previous PR row of the same section (wraps), keeping the panel selection on it.
+  step(dir) {
+    const cur = this.dv ?? this.pv; if (!cur) return;
+    const items = this.items(), at = items.find((x) => x.kind === "pr" && x.d.url === cur.d.url); if (!at) return;
+    const sibs = items.filter((x) => x.kind === "pr" && x.key === at.key); if (sibs.length < 2) return;
+    const nx = sibs[(sibs.indexOf(at) + dir + sibs.length) % sibs.length];
+    this.sel = nx.id; this.dv = null; this.pv = null; this.activate(nx);
+  }
 
   closeDraft() { this.dv = null; this.handle.focus(); this.cxRef.notify(); }
 
@@ -426,27 +508,30 @@ export default class InboxPanel extends View {
     const k = e.key;
     if (e.modifiers?.alt && ["h", "j", "k", "l"].includes(k)) { leavePanel({ h: "left", j: "down", k: "up", l: "right" }[k]); cx.timer.after(150, (cx) => cx.notify()); cx.stop_propagation(); return; }
     if (k === "escape" || k === "backspace") this.closeDraft();
+    else if (k === "j" || k === "down") this.step(1);
+    else if (k === "k" || k === "up") this.step(-1);
     else if (k === "g") { const d = this.dv.d; this.dv = null; this.open(d); }
     else return;
     cx.stop_propagation(); cx.notify();
   }
 
   renderDv(t, focused) {
-    const v = this.dv, mode = this.draftMode().replace(/^--/, "");
+    const v = this.dv, mode = this.draftMode().replace(/^--/, ""), marker = v.kind === "marker";
     const section = (title) => div().px(2).pt(6).text_size(12).font_semibold().text_color(t.muted).child(title.toUpperCase());
     const mdv = (id, txt) => TextView.markdown(id, clean(txt, 40000).replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]*>/g, "")).on_link_click(() => {}).selectable(true).text_size(12).text_color(t.foreground);
     const pi = v.text.search(/^##\s+Proposed text/im), post = proposedText(v.text), notes = pi >= 0 ? v.text.slice(0, pi).trimEnd() : v.text;
     const kids = v.loading ? [div().p(8).text_size(12).text_color(t.dim).child("Loading…")]
       : v.err && !v.text ? [div().p(8).text_size(12).text_color(t.blocked).child(v.err)]
+      : marker ? [mdv("inb-marker-" + v.file, v.text)]
       : [...(post ? [section("Will be posted"), v_flex().id("inb-draft-post").p(12).rounded(7).border_1().border_color(t.accent).child(mdv("inb-draft-post-" + v.file, post))] : []),
          ...(notes ? [section("Draft from rev · notes"), mdv("inb-draft-notes-" + v.file, notes)] : [])];
     return v_flex().id("inbox-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx)).size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(focused ? t.accent : t.border).text_color(t.foreground)
       .child(h_flex().h(30).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_none().text_size(12).font_medium().text_color(t.accent).child("Draft review"))
+        .child(div().flex_none().text_size(12).font_medium().text_color(t.accent).child(marker ? "Can't review" : "Draft review"))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${v.d.repo.split("/")[1] ?? v.d.repo}#${v.d.n}`))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(/Verdict/i.test((v.text ?? "").split(/^##\s/m)[0]) ? "verdict: " + mode : "")))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(marker ? "" : /Verdict/i.test((v.text ?? "").split(/^##\s/m)[0]) ? "verdict: " + mode : "")))
       .child(v_flex().id("inbox-draft-body").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10).children(kids))
-      .child(div().flex_none().min_h(30).px(10).py(4).flex().items_center().border_t(1).border_color(t.border).child(keyHints("g open in Git · Esc back", t)));
+      .child(div().flex_none().min_h(30).px(10).py(4).flex().items_center().border_t(1).border_color(t.border).child(keyHints("j/k next · g open in Git · Esc back", t)));
   }
 
   closeDetail() { this.det = null; this.marks.clear(); this.confirm = false; this.results = null; this.handle.focus(); }
@@ -546,7 +631,10 @@ export default class InboxPanel extends View {
   after150(cmd) { this.cxRef?.timer.after(150, () => run(cmd)); }
 
   activate(it) {
-    if (it.kind === "pr") { const f = this.draftFiles.get(`${(it.d.repo.split("/")[1] ?? it.d.repo)}#${it.d.n}`); if (f && it.cat === "review" && !it.d.my) this.openDraft(it.d, f); else this.open(it.d); }
+    if (it.kind === "pr") {
+      const key = keyOf(it.d), f = this.draftFiles.get(key), mf = this.draftFiles.get("skip:" + key);
+      if (f && it.cat === "draft") this.openDraft(it.d, f); else if (mf && it.cat === "cant" && !(shared("pr-skip") || {})[key]) this.openDraft(it.d, mf, "marker"); else this.openPv(it.d, it.cat);
+    }
     else if (it.kind === "appr") this.openDetail(it.q.id);
     else if (it.kind === "health") setShared("broker-ask", Date.now());
     else if (it.kind === "srv") this.tunnel(it.x);
@@ -562,7 +650,8 @@ export default class InboxPanel extends View {
     if (!it) return "j/k move" + esc;
     if (it.head) return "Enter fold · a fold all · j/k move" + esc;
     switch (it.kind) {
-      case "pr": return "Enter open · o git · r refresh" + esc;
+      case "pr": return it.cat === "draft" ? "Enter read · u can't review · o git" + esc : it.cat === "cant" ? "Enter read · u undo · o git" + esc : it.cat === "review" ? "Enter read · u can't review · o git" + esc : "Enter read · o git · r refresh" + esc;
+      case "skip": return "Enter save reason · Esc cancel";
       case "appr": return "Enter details · b gb-ok" + esc;
       case "health": return "Enter refresh" + esc;
       case "task": return "Enter open · x done · d delete · n new" + esc;
@@ -590,14 +679,15 @@ export default class InboxPanel extends View {
   render(cx) {
     const t = theme(), inb = this.inb, s = inb ? sections(inb) : null, focused = this.handle.is_focused();
     if (this.dv) return this.renderDv(t, focused);
+    if (this.pv) return this.pv.render(t, focused);
     if (this.schedv) return this.schedv.render(t, focused, cx);
     if (this.det) return this.renderDet(t, focused);
     const hideQ = this.queuedPrs(), vis = (l) => l.filter((d) => !hideQ.has(this.prKey(d.repo, d.n)));
-    const total = s ? vis(s.fix).length + vis(s.toReview).length + vis(s.rerev).length + vis(s.talk).length + vis(s.ready).length : 0;
+    const total = s ? vis(s.fix).length + vis(s.drafted).length + vis(s.toReview).length + vis(s.rerev).length + vis(s.talk).length + vis(s.ready).length : 0;
     const lateN = (this.tasks ?? []).filter((k) => k.due && k.due.slice(0, 10) <= ymd(new Date())).length;
     const iconBtn = (id, text, onClick) => div().id(id).w(24).h(24).flex().items_center().justify_center().flex_none().rounded(6).cursor_pointer().text_size(13).text_color(t.muted).hover((x) => x.bg(t.hover)).on_click(onClick).child(text);
     const chip = (text, color) => div().flex_none().h(16).px(6).flex().items_center().rounded(5).border_1().border_color(t.border).text_size(11).text_color(color).child(text);
-    const colorOf = { fix: t.blocked, review: t.blocked, rerev: t.blocked, talk: t.working, ready: t.done, overdue: t.blocked, today: t.working, running: t.done, stopped: t.dim, on: t.done, pending: t.blocked, wait: s && s.wait.some((d) => Date.now() - Date.parse(d.updatedAt) > WAIT_DAYS * DAY) ? t.working : t.dim };
+    const colorOf = { draft: t.accent, cant: t.dim, fix: t.blocked, review: t.blocked, rerev: t.blocked, talk: t.working, ready: t.done, overdue: t.blocked, today: t.working, running: t.done, stopped: t.dim, on: t.done, pending: t.blocked, wait: s && s.wait.some((d) => Date.now() - Date.parse(d.updatedAt) > WAIT_DAYS * DAY) ? t.working : t.dim };
     const ciTail = (d) => (d.ci === "fail" ? "CI failing" : d.decision === "CHANGES_REQUESTED" ? "changes asked" : "");
     const tailOf = { fix: ciTail, review: (d) => (Date.now() - Date.parse(d.createdAt) > 3 * DAY ? "waiting" : ""), rerev: (d) => d.flag, wait: (d) => (Date.now() - Date.parse(d.updatedAt) > WAIT_DAYS * DAY ? "stale" : "") };
     const row = (it) => {
@@ -608,8 +698,8 @@ export default class InboxPanel extends View {
           .child(div().flex_none().text_size(11).text_color(t.accent).child(`${short} #${d.n}`))
           .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(d.author)))
         .child(div().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(d.title))
+        .when(it.cat === "cant", (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(`${skipOf(d)?.by ?? "tm"}: ${skipOf(d)?.reason ?? ""}`)))
         .child(h_flex().gap(5).items_center().min_w(0)
-          .when(it.cat === "review" && !d.my && this.drafts.has(`${short}#${d.n}`), (el) => el.child(chip("drafted", t.accent)))
           .child(chip(LABEL[it.cat], it.cat === "wait" ? t.dim : colorOf[it.cat]))
           .when(fresh && it.cat !== "talk", (el) => el.child(chip("new", t.working)))
           .when(Boolean(tail), (el) => el.child(chip(tail, t.dim)))
@@ -718,7 +808,10 @@ export default class InboxPanel extends View {
       .child(div().id("inbox-add-cal").flex_none().h(18).px(6).flex().items_center().rounded(5).border_1().border_color(t.border).cursor_pointer().text_size(11).text_color(t.accent)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.cycleCal(cx)).child(this.cal.toUpperCase()))
       .child(Input.new(this.addState).flex_1().min_w(0).h(24).text_size(12.8).text_color(t.foreground));
-    const draw = (it) => (it.head ? head(it) : it.kind === "devform" ? this.devf.render(t) : it.kind === "add" ? addRow : it.kind === "appr" ? arow(it) : it.kind === "health" ? hrow(it) : it.kind === "task" ? trow(it) : it.kind === "dev" ? drow(it) : it.kind === "srv" ? vrow(it) : it.kind === "bm" ? brow(it) : it.kind === "job" ? jrow(it) : it.kind === "more" ? more(it) : row(it));
+    const skipRow = h_flex().id("inbox-skip-row").flex_none().px(6).py(4).gap(6).items_center().rounded(7).border_1().border_color(t.accent).bg(t.raised)
+      .child(div().flex_none().h(18).px(6).flex().items_center().rounded(5).border_1().border_color(t.border).text_size(11).text_color(t.accent).child(this.skipping ? `#${this.skipping.n}` : ""))
+      .child(Input.new(this.skipState).flex_1().min_w(0).h(24).text_size(12.8).text_color(t.foreground));
+    const draw = (it) => (it.head ? head(it) : it.kind === "skip" ? skipRow : it.kind === "devform" ? this.devf.render(t) : it.kind === "add" ? addRow : it.kind === "appr" ? arow(it) : it.kind === "health" ? hrow(it) : it.kind === "task" ? trow(it) : it.kind === "dev" ? drow(it) : it.kind === "srv" ? vrow(it) : it.kind === "bm" ? brow(it) : it.kind === "job" ? jrow(it) : it.kind === "more" ? more(it) : row(it));
     return v_flex().id("inbox-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx)).size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(focused ? t.accent : t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(30).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().id("inbox-title").font_semibold().cursor_pointer().on_click(() => { setShared("git-tab", "inbox"); run("mod.open", { name: "changes-float" }); }).child("Inbox"))
