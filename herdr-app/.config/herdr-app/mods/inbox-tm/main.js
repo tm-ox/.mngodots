@@ -25,14 +25,14 @@ const saveFolded = (s) => { try { localStorage.setItem(LS, JSON.stringify([...s]
 
 const DAY = 864e5;
 const SHOW_READY = false; // approved PRs of mine: off while tm does not merge; turn on for repos where tm merges
-const LABEL = { draft: "draft", cant: "can't review", fix: "to fix", review: "to review", rerev: "re-review", talk: "comments", wait: "waiting", ready: "ready", overdue: "overdue", today: "today", running: "running", stopped: "stopped", on: "on", pending: "pending" };
+const LABEL = { draft: "draft", cant: "can't review", fix: "to fix", review: "to review", rerev: "re-review", talk: "comments", wait: "waiting", ready: "ready", okd: "approved", overdue: "overdue", today: "today", running: "running", stopped: "stopped", on: "on", pending: "pending" };
 const HCRON = async (args) => { const r = await exec("sh", ["-c", '"$HOME/.local/bin/hcron" "$@"', "hcron", ...args], { on: "tm-serve", timeout: 20000 }); if (r.code !== 0) throw new Error("hcron failed"); return JSON.parse(r.stdout); };
 const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const nextWhen = (ts) => { const d = new Date(ts * 1000), diff = (d - Date.now()) / 1000, p = (n) => String(n).padStart(2, "0"); return diff < 3600 ? `in ${Math.max(1, Math.round(diff / 60))}m` : diff < 86400 ? `in ${Math.floor(diff / 3600)}h` : `${DOW[d.getDay()]} ${p(d.getHours())}:${p(d.getMinutes())}`; };
-const GROUP = { tasks: "mine", appr: "repo", drafts: "repo", prs: "repo", cant: "repo", wait: "repo" }; // a rule is drawn where the group changes
+const GROUP = { tasks: "mine", appr: "repo", drafts: "repo", prs: "repo", okd: "repo", cant: "repo", wait: "repo" }; // a rule is drawn where the group changes
 const PINNED = ["sched", "dev"]; // occasional sections: pinned under a divider at the bottom of the panel
 const WAIT_DAYS = 3; // a waiting item older than this turns the group count amber
-const AUTO_FOLD = ["dev", "sched", "wait", "cant"]; // occasional sections: folded on load only; the state is kept after that
+const AUTO_FOLD = ["dev", "sched", "wait", "cant", "okd"]; // occasional sections: folded on load only; the state is kept after that
 
 
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -56,6 +56,7 @@ function sections(inb) {
   const real = (l) => (l ?? []).filter((d) => !d.draft);
   const mine = real(inb.mine), waiting = real(inb.waiting), review = real(inb.review);
   const fix = pick(mine, (d) => d.decision === "CHANGES_REQUESTED"); // only when a reviewer asked for changes
+  const okd = pick(review, (d) => d.appr.length > 0 && !d.my && !isPosted(d)).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)); // someone else already approved: not ours to review
   const donePosted = pick(review, (d) => !d.covered && !d.my && isPosted(d));
   const cant = pick(review, (d) => !d.covered && Boolean(skipOf(d)));
   const drafted = pick(review, (d) => !d.covered && !d.my && DRAFTS.has(keyOf(d))).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
@@ -67,7 +68,7 @@ function sections(inb) {
   // Nothing for tm to do: own PRs with nothing to fix, PRs tm reviewed with no new commits, threads where tm spoke last
   // (act is 0 then). Approved own PRs that are ready to merge stay out: that is tm's move, not a wait.
   const wait = [...donePosted, ...pick(waiting, () => true), ...pick(mine, (d) => !(d.decision === "APPROVED" || (d.appr.length > 0 && d.ci !== "wait" && d.ci !== "fail")))].sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
-  return { fix, toReview, drafted, cant, rerev, talk, ready, wait, covered };
+  return { fix, okd, toReview, drafted, cant, rerev, talk, ready, wait, covered };
 }
 
 // dev-server and throwaway-mongo on tm-serve, from status-git's shared("broker") probe (plain status lines). Ids are
@@ -168,7 +169,7 @@ export default class InboxPanel extends View {
   // status-git counts, toasts and the header chip skip these PRs: it reads the list of urls from shared("pr-parked").
   publishParked() {
     const inb = this.inb; if (!inb) return;
-    const urls = (inb.review ?? []).filter((d) => !d.covered && (skipOf(d) || (!d.my && (DRAFTS.has(keyOf(d)) || isPosted(d))))).map((d) => d.url).sort();
+    const urls = (inb.review ?? []).filter((d) => (d.appr.length > 0 && !d.my && !isPosted(d)) || !d.covered && (skipOf(d) || (!d.my && (DRAFTS.has(keyOf(d)) || isPosted(d))))).map((d) => d.url).sort();
     if (JSON.stringify(urls) !== JSON.stringify(shared("pr-parked") ?? [])) setShared("pr-parked", urls);
   }
 
@@ -328,9 +329,10 @@ export default class InboxPanel extends View {
       const hide = this.queuedPrs(), vis = (l) => l.filter((d) => !hide.has(this.prKey(d.repo, d.n)));
       const cats = [["fix", vis(s.fix)], ["review", vis(s.toReview)], ["rerev", vis(s.rerev)], ["talk", vis(s.talk)], ["ready", vis(s.ready)]];
       const n = cats.reduce((a, [, l]) => a + l.length, 0);
-      const dr = vis(s.drafted), cn = vis(s.cant);
+      const dr = vis(s.drafted), cn = vis(s.cant), ok = vis(s.okd);
       push("drafts", "Drafts to check", dr.length, [["draft", dr.length]], dr.map((d) => ({ id: "r:" + d.url, key: "drafts", kind: "pr", cat: "draft", d })));
       push("cant", "Can't review", cn.length, [["cant", cn.length]], [...(this.skipping ? [{ id: "a:skip", key: "cant", kind: "skip" }] : []), ...cn.map((d) => ({ id: "r:" + d.url, key: "cant", kind: "pr", cat: "cant", d }))], Boolean(this.skipping));
+      push("okd", "Approved by others", ok.length, [["okd", ok.length]], ok.map((d) => ({ id: "r:" + d.url, key: "okd", kind: "pr", cat: "okd", d })));
       push("prs", "Pull requests", n, cats.filter(([, l]) => l.length).map(([k, l]) => [k, l.length]), cats.flatMap(([cat, list]) => list.map((d) => ({ id: "r:" + d.url, key: "prs", kind: "pr", cat, d }))));
     }
     if (this.tasks?.length || this.adding) {
@@ -351,7 +353,7 @@ export default class InboxPanel extends View {
         [...(this.devf ? [{ id: "f:dev", key: "dev", kind: "devform" }] : []), ...bms.map((b) => ({ id: "b:" + b.id, key: "dev", kind: "bm", b })), ...this.devs.map((l) => ({ id: "d:" + l.pid + ":" + l.port, key: "dev", kind: "dev", l })), ...srv.map((x) => ({ id: "v:" + x.type + x.id, key: "dev", kind: "srv", x }))], Boolean(this.devf));
     }
     // Order: mine (Tasks) first, then repo work (Approvals, Pull requests, Waiting), then the pinned occasional sections. Stable sort keeps row order.
-    const rank = { tasks: 0, appr: 1, drafts: 2, prs: 3, cant: 4, wait: 5, sched: 6, dev: 7 };
+    const rank = { tasks: 0, appr: 1, drafts: 2, prs: 3, okd: 3.5, cant: 4, wait: 5, sched: 6, dev: 7 };
     out.sort((a, b) => (rank[a.key] ?? 9) - (rank[b.key] ?? 9));
     return out;
   }
@@ -687,7 +689,7 @@ export default class InboxPanel extends View {
     const lateN = (this.tasks ?? []).filter((k) => k.due && k.due.slice(0, 10) <= ymd(new Date())).length;
     const iconBtn = (id, text, onClick) => div().id(id).w(24).h(24).flex().items_center().justify_center().flex_none().rounded(6).cursor_pointer().text_size(13).text_color(t.muted).hover((x) => x.bg(t.hover)).on_click(onClick).child(text);
     const chip = (text, color) => div().flex_none().h(16).px(6).flex().items_center().rounded(5).border_1().border_color(t.border).text_size(11).text_color(color).child(text);
-    const colorOf = { draft: t.accent, cant: t.dim, fix: t.blocked, review: t.blocked, rerev: t.blocked, talk: t.working, ready: t.done, overdue: t.blocked, today: t.working, running: t.done, stopped: t.dim, on: t.done, pending: t.blocked, wait: s && s.wait.some((d) => Date.now() - Date.parse(d.updatedAt) > WAIT_DAYS * DAY) ? t.working : t.dim };
+    const colorOf = { draft: t.accent, cant: t.dim, fix: t.blocked, review: t.blocked, rerev: t.blocked, talk: t.working, ready: t.done, okd: t.done, overdue: t.blocked, today: t.working, running: t.done, stopped: t.dim, on: t.done, pending: t.blocked, wait: s && s.wait.some((d) => Date.now() - Date.parse(d.updatedAt) > WAIT_DAYS * DAY) ? t.working : t.dim };
     const ciTail = (d) => (d.ci === "fail" ? "CI failing" : d.decision === "CHANGES_REQUESTED" ? "changes asked" : "");
     const tailOf = { fix: ciTail, review: (d) => (Date.now() - Date.parse(d.createdAt) > 3 * DAY ? "waiting" : ""), rerev: (d) => d.flag, wait: (d) => (Date.now() - Date.parse(d.updatedAt) > WAIT_DAYS * DAY ? "stale" : "") };
     const row = (it) => {

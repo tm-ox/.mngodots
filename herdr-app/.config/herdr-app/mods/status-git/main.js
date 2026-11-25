@@ -26,9 +26,18 @@ function parseBroker(out) {
 
 // Repo pinned to the active tab (else its space): the agents run in ~/workspace while the code lives elsewhere.
 // Stored in shared("git-pins") as { [tabId | "space:"+spaceId]: [repo paths] }; Herdr saves shared state itself.
+// A pin is a local path or "machine:/abs/path" (a repo on another machine, reached over ssh).
+const RHOST = /^([\w.-]+):(\/.+)$/;
+const shq = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+function hcx(argv) {
+  const m = argv[0] === "exec" && argv[1] === "sh" && RHOST.exec(String(argv[5] ?? ""));
+  if (!m) return hc(argv);
+  const body = 'cd "$1" || exit 1; export GIT_TERMINAL_PROMPT=0; ' + argv[3];
+  return exec("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", m[1], "sh -c " + shq(body) + " sh " + [m[2], ...argv.slice(6)].map(shq).join(" ")]);
+}
 function pinOf() {
   const sp = spaces().find((s) => s.active);
-  if (!sp || sp.machine) return null;
+  if (!sp) return null;
   const tab = sp.tabs.find((t) => t.active), pins = shared("git-pins") || {};
   const list = (tab && pins[tab.id]) || pins["space:" + sp.id];
   return Array.isArray(list) && list.length ? list : null;
@@ -151,7 +160,9 @@ export default class WorkspaceStatus extends View {
       let n = null;
       try {
         if (cwd) {
-          const r = await hc(["exec", "git", "--no-optional-locks", "-C", cwd, "status", "--porcelain"]);
+          const r = RHOST.test(cwd)
+            ? await hcx(["exec", "sh", "-c", "git --no-optional-locks status --porcelain", "sh", cwd])
+            : await hc(["exec", "git", "--no-optional-locks", "-C", cwd, "status", "--porcelain"]);
           if (r.code === 0) n = r.stdout.split("\n").filter(Boolean).length;
         }
       } catch {}
@@ -184,10 +195,11 @@ export default class WorkspaceStatus extends View {
       const repos = new Map(), detail = new Map();
       await Promise.all(cwds.map(async (cwd) => {
         try {
-          const r = await hc(["exec", "sh", "-c", script, "sh", cwd]);
+          const r = await hcx(["exec", "sh", "-c", script, "sh", cwd]);
           if (r.code !== 0) return;
-          const [top, head, ...rest] = r.stdout.split("\n");
-          if (!top) return;
+          const [top0, head, ...rest] = r.stdout.split("\n");
+          if (!top0) return;
+          const top = RHOST.test(cwd) ? RHOST.exec(cwd)[1] + ":" + top0 : top0;
           if (detail.has(top)) { detail.get(top).cwds.push(cwd); return; }
           const all = JSON.parse(rest.join("\n") || "[]");
           const name = top.split("/").pop();

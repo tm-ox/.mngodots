@@ -81,9 +81,20 @@ const colHead = (cols, t, px = 10) => h_flex().w_full().flex_none().px(px).gap(1
 
 // Repo pinned to the active tab (else its space): the agents run in ~/workspace while the code lives elsewhere.
 // Stored in shared("git-pins") as { [tabId | "space:"+spaceId]: [repo paths] }; Herdr saves shared state itself.
+// A pin is a local path or "machine:/abs/path" (a repo on another machine, reached over ssh like the Backups tab does).
+const RHOST = /^([\w.-]+):(\/.+)$/;
+const tildeP = (p) => p.replace(/^(?:([\w.-]+:))?\/home\/[^/]+/, "$1~");
+const shq = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+// `hc exec sh -c script sh <cwd> args...`; a "machine:/path" cwd runs the same script over ssh on that machine.
+function hcx(argv) {
+  const m = argv[0] === "exec" && argv[1] === "sh" && RHOST.exec(String(argv[5] ?? ""));
+  if (!m) return hc(argv);
+  const body = 'cd "$1" || exit 1; export GIT_TERMINAL_PROMPT=0; ' + argv[3];
+  return exec("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", m[1], "sh -c " + shq(body) + " sh " + [m[2], ...argv.slice(6)].map(shq).join(" ")]);
+}
 function pinOf() {
   const sp = spaces().find((s) => s.active);
-  if (!sp || sp.machine) return null;
+  if (!sp) return null;
   const tab = sp.tabs.find((t) => t.active), pins = shared("git-pins") || {};
   const list = (tab && pins[tab.id]) || pins["space:" + sp.id];
   return Array.isArray(list) && list.length ? list : null;
@@ -97,7 +108,7 @@ function setPin(list) {
 }
 function location() {
   const pin = pinOf();
-  if (pin) return { cwd: pin[0], on: null };
+  if (pin) { const m = RHOST.exec(pin[0]); return m ? { cwd: m[2], on: m[1] } : { cwd: pin[0], on: null }; }
   const space = spaces().find((s) => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
@@ -224,9 +235,10 @@ export default class Changes extends View {
       const seen = new Map(); let failed = null;
       await Promise.all(cwds.map(async (cwd) => {
         try {
-          const r = await hc(["exec", "sh", "-c", script, "sh", cwd]);
+          const r = await hcx(["exec", "sh", "-c", script, "sh", cwd]);
           if (r.code !== 0) return;
-          const [top, ...rest] = r.stdout.split("\n");
+          const [top0, ...rest] = r.stdout.split("\n");
+          const top = top0 && (RHOST.exec(cwd) ? RHOST.exec(cwd)[1] + ":" + top0 : top0);
           if (!top || seen.has(top)) return;
           const body = rest.join("\n");
           let list; try { list = JSON.parse(body || "[]"); } catch { failed = body.trim().split("\n")[0]; return; }
@@ -250,6 +262,8 @@ export default class Changes extends View {
 
   togglePin(cx) {
     if (pinOf()) { setPin(null); this.loadPrs(cx, true); cx.notify(); return; }
+    const sp = spaces().find((s) => s.active);
+    if (sp?.machine) { this.openPicker(sp.machine, cx); return; }
     cx.spawn(async (cx) => {
       try { const dir = await pickFolder({ prompt: "Pin this tab to repo" }); if (dir) { setPin([dir]); this.loadPrs(cx, true); } } catch {}
       cx.notify();
@@ -455,6 +469,7 @@ export default class Changes extends View {
     const t = theme(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const hint = this.helpOpen ? ""
+      : this.rp ? "Type to filter · ↑ ↓ choose · Enter pin · Esc cancel"
       : this.detail ? (this.detail.fromInbox ? "N P next/prev PR · " : "") + "R notes"
       : this.tab === "changes" ? "Enter edit in vim"
       : this.tab === "inbox" ? "B browser · A all open PRs · O scope · R refresh"
@@ -470,6 +485,8 @@ export default class Changes extends View {
             .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).child(text)))))))));
     return v_flex().id("changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
+        if (this.rp && this.pickKey(e, cx)) { cx.stop_propagation(); return; }
+        if (this.rp && this.typing) return;
         if (!this.typing) {
           if (this.helpOpen) { this.helpOpen = false; cx.notify(); if (e.key !== "escape" && e.key !== "backspace") { cx.stop_propagation(); return; } }
           else if (e.key === "?" || (e.key === "/" && e.modifiers?.shift)) { this.helpOpen = true; cx.stop_propagation(); cx.notify(); return; }
@@ -569,16 +586,17 @@ export default class Changes extends View {
         .when(!this.helpOpen && !this.detail && this.tab === "changes", (e) => e.child(div().px(4).text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().px(4).text_size(11).text_color(t.ansi1).child(`−${del}`)))
         .when(this.helpOpen, (e) => e.child(div().text_size(12).text_color(t.dim).mr(6).child("back")))
         .child(div().id("pin").h_full().px(10).flex().items_center().cursor_pointer().text_size(11).text_color(pinOf() ? t.accent : t.dim).hover((x) => x.text_color(pinOf() ? t.accent : t.muted)).on_click((_e, cx) => this.togglePin(cx))
-          .child(h_flex().gap(6).items_center().child(keyChip("P", t)).child(pinOf() ? `Pinned · ${pinOf()[0].replace(/^\/home\/[^/]+/, "~")}` : "Pin repo")))
+          .child(h_flex().gap(6).items_center().child(keyChip("P", t)).child(pinOf() ? `Pinned · ${tildeP(pinOf()[0])}` : "Pin repo")))
         .when(!this.typing, (e) => e.child(div().pr(10).flex().items_center().child(keyChip("?", t)))))
       .when(this.helpOpen, helpPanel)
-      .when(!this.helpOpen && Boolean(this.detail), (e) => e.child(this.detailBody(t)))
-      .when(!this.helpOpen && !this.detail && this.tab === "inbox", (e) => e.child(this.inboxBody(t)))
-      .when(!this.helpOpen && !this.detail && this.tab === "dashboard", (e) => e.child(this.dashBody(t)))
-      .when(!this.helpOpen && !this.detail && (this.tab === "open" || this.tab === "merged"), (e) => e.child(this.prBody(t)))
-      .when(!this.helpOpen && !this.detail && this.tab === "changes", (e) => e.child(this.changesBody(t, enabled)))
-      .when(!this.helpOpen && !this.detail && this.tab === "repos", (e) => e.child(this.reposBody(t)))
-      .when(!this.helpOpen && !this.detail && this.tab === "issues", (e) => e.child(this.issuesBody(t)))
+      .when(!this.helpOpen && Boolean(this.rp), (e) => e.child(this.pickBody(t)))
+      .when(!this.helpOpen && !this.rp && Boolean(this.detail), (e) => e.child(this.detailBody(t)))
+      .when(!this.helpOpen && !this.rp && !this.detail && this.tab === "inbox", (e) => e.child(this.inboxBody(t)))
+      .when(!this.helpOpen && !this.rp && !this.detail && this.tab === "dashboard", (e) => e.child(this.dashBody(t)))
+      .when(!this.helpOpen && !this.rp && !this.detail && (this.tab === "open" || this.tab === "merged"), (e) => e.child(this.prBody(t)))
+      .when(!this.helpOpen && !this.rp && !this.detail && this.tab === "changes", (e) => e.child(this.changesBody(t, enabled)))
+      .when(!this.helpOpen && !this.rp && !this.detail && this.tab === "repos", (e) => e.child(this.reposBody(t)))
+      .when(!this.helpOpen && !this.rp && !this.detail && this.tab === "issues", (e) => e.child(this.issuesBody(t)))
   }
 
   // ---- Repos tab: a saved list of repos (shared("git-repos")) with status, commit + push and pull ----
@@ -681,7 +699,7 @@ export default class Changes extends View {
     });
   }
 
-  openRepo(path, cx) { if (/^[\w.-]+:\//.test(path)) { this.rnote = { ok: false, text: "Open works for local repos only." }; cx.notify(); return; } setPin([path]); this.loadPrs(cx, true); this.setTab("changes", cx); }
+  openRepo(path, cx) { setPin([path]); this.loadPrs(cx, true); this.setTab("changes", cx); }
 
   reposKey(e, cx) {
     const k = e.key, list = this.repoList(), path = list[this.rsel];
@@ -702,6 +720,76 @@ export default class Changes extends View {
     else return false;
     cx.notify();
     return true;
+  }
+
+  // Repo picker for a remote space: pickFolder is local-only, so list the git repos on that machine.
+  openPicker(machine, cx) {
+    this.rp = { machine, items: null, err: null, sel: 0, note: null };
+    this.pInput = InputState.new({ placeholder: "Filter repos, or type a path (/… or ~/…)…" });
+    this.pInput.on("change", (_e, cx) => { this.rp.sel = 0; this.rp.note = null; cx.notify(); });
+    this.pInput.on("submit", (_e, cx) => this.pickConfirm(cx));
+    this.pInput.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.pInput.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    cx.timer.after(60, () => this.pInput?.focus());
+    const rp = this.rp, script = `find "$HOME/repos" "$HOME/bot-repos" "$HOME/workspace" -maxdepth 4 \\( -name node_modules -o -name .cache \\) -prune -o -name .git -print 2>/dev/null | sed 's,/\\.git$,,' | sort`;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", machine, "sh -c " + shq(script)]);
+        if (this.rp !== rp) return;
+        if (r.code !== 0 && !r.stdout.trim()) rp.err = (r.stderr || "Could not list repos on " + machine).trim().split("\n")[0];
+        rp.items = r.stdout.split("\n").filter(Boolean);
+      } catch (e) { if (this.rp === rp) { rp.err = String(e.message ?? e); rp.items = []; } }
+      cx.notify();
+    });
+    cx.notify();
+  }
+  pickList() {
+    const rp = this.rp, words = (this.pInput?.value() ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    return (rp?.items ?? []).filter((p) => words.every((w) => tildeP(p).toLowerCase().includes(w)));
+  }
+  closePicker(cx) { this.rp = null; this.pInput = null; this.typing = false; this.handle.focus(); cx.notify(); }
+  pickPin(path, cx) { const rp = this.rp; setPin([rp.machine + ":" + path]); this.closePicker(cx); this.loadPrs(cx, true); this.refresh(cx); }
+  pickConfirm(cx) {
+    const rp = this.rp; if (!rp || rp.busy) return;
+    const list = this.pickList(), typed = (this.pInput.value() ?? "").trim();
+    if (list[rp.sel]) { this.pickPin(list[rp.sel], cx); return; }
+    if (!/^(\/|~)/.test(typed)) { rp.note = "Choose a repo or type a path starting with / or ~."; cx.notify(); return; }
+    rp.busy = true; rp.note = "Checking " + typed + "…"; cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const script = 'p=$1; case "$p" in "~"*) p="$HOME${p#"~"}";; esac; cd "$p" 2>/dev/null && git rev-parse --show-toplevel 2>&1';
+        const r = await exec("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", rp.machine, "sh -c " + shq(script) + " sh " + shq(typed)]);
+        if (this.rp !== rp) return;
+        if (r.code === 0 && r.stdout.trim().startsWith("/")) this.pickPin(r.stdout.trim().split("\n")[0], cx);
+        else { rp.note = "Not a git repository on " + rp.machine + " (type the repo folder itself)."; }
+      } catch (e) { if (this.rp === rp) rp.note = String(e.message ?? e); }
+      if (this.rp === rp) rp.busy = false;
+      cx.notify();
+    });
+  }
+  pickKey(e, cx) {
+    const k = e.key, n = this.pickList().length;
+    if (k === "escape") { this.closePicker(cx); return true; }
+    if (k === "down" || (k === "j" && e.modifiers?.control)) { this.rp.sel = Math.min(n - 1, this.rp.sel + 1); cx.notify(); return true; }
+    if (k === "up" || (k === "k" && e.modifiers?.control)) { this.rp.sel = Math.max(0, this.rp.sel - 1); cx.notify(); return true; }
+    return false;
+  }
+  pickBody(t) {
+    const rp = this.rp, list = this.pickList();
+    rp.sel = Math.max(0, Math.min(rp.sel, list.length - 1));
+    const rows = list.map((p, i) => { const sel = i === rp.sel; return h_flex().id(`pk-${i}`).h(30).flex_none().px(10).gap(10).items_center().rounded(7).cursor_pointer().bg(sel ? t.selected : "#00000000").hover((s) => s.bg(sel ? t.selected : t.hover))
+      .on_click((_e, cx) => this.pickPin(p, cx))
+      .child(div().w(200).flex_none().truncate().text_color(sel ? t.foreground : t.muted).child(p.split("/").pop()))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tildeP(p))); });
+    return v_flex().flex_1().min_h(0).gap(8).p(12)
+      .child(div().text_size(11).text_color(t.dim).child(`Pin this tab to a repo on ${rp.machine}`))
+      .child(Input.new(this.pInput).flex_none().h(32).px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .when(Boolean(rp.note), (e) => e.child(div().text_size(11).text_color(t.blocked).child(rp.note)))
+      .child(v_flex().id("pk-list").flex_1().min_h(0).gap(1).overflow_y_scrollbar()
+        .when(rp.items === null, (e) => e.child(div().p(8).text_color(t.dim).child("Looking for repos…")))
+        .when(Boolean(rp.err), (e) => e.child(div().p(8).text_color(t.ansi1).child(rp.err)))
+        .when(rp.items !== null && !list.length && !rp.err, (e) => e.child(div().p(8).text_color(t.dim).child("No match. Type an absolute path and press Enter.")))
+        .children(rows));
   }
 
   reposBody(t) {
@@ -772,7 +860,7 @@ export default class Changes extends View {
       const next = {};
       await Promise.all(repos.map(async (r) => {
         try {
-          const o = await hc(["exec", "sh", "-c", script, "sh", r.top]);
+          const o = await hcx(["exec", "sh", "-c", script, "sh", r.top]);
           if (o.code !== 0) return;
           const v = { commits: [], days: {}, authors: {} };
           for (const line of o.stdout.split("\n")) {
@@ -893,7 +981,7 @@ export default class Changes extends View {
   ghRun(det, args) {
     // "gh:owner/repo" = a repo without a local clone (Inbox): run from $HOME with -R.
     if (det.top.startsWith("gh:")) return hc(["exec", "sh", "-c", 'cd "$HOME" || exit 1; r=$1; shift; exec gh "$@" -R "$r"', "sh", det.top.slice(3), ...args]);
-    return hc(["exec", "sh", "-c", 'cd "$1" || exit 1; shift; exec gh "$@"', "sh", det.top, ...args]);
+    return hcx(["exec", "sh", "-c", 'cd "$1" || exit 1; shift; exec gh "$@"', "sh", det.top, ...args]);
   }
 
   openPr(d, top, cx) {
@@ -1152,7 +1240,7 @@ export default class Changes extends View {
       const out = [];
       await Promise.all(tops.map(async ([top, name]) => {
         try {
-          const r = await hc(["exec", "sh", "-c", 'cd "$1" && gh issue list --state open --limit 60 --json number,title,author,assignees,labels,createdAt,updatedAt,url 2>&1', "sh", top]);
+          const r = await hcx(["exec", "sh", "-c", 'cd "$1" && gh issue list --state open --limit 60 --json number,title,author,assignees,labels,createdAt,updatedAt,url 2>&1', "sh", top]);
           let list; try { list = JSON.parse(r.stdout || "[]"); } catch { this.iError = r.stdout.trim().split("\n")[0]; return; }
           out.push({ top, name, list });
         } catch {}
